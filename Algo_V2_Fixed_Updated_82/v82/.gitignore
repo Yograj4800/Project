@@ -1,0 +1,28 @@
+# ══════════════════════════════════════════════════════════════
+# SECURITY — Files that must NEVER be committed to source control
+# ══════════════════════════════════════════════════════════════
+
+# Credentials (contains API keys, PINs, TOTP secrets)
+.env
+config.json
+
+# Use .env.example and config.json.example as templates instead
+
+# Database (large binary, contains personal trade data)
+*.db
+*.sqlite3
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db

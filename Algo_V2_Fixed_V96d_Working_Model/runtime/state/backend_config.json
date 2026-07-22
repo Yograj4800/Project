@@ -1,0 +1,22 @@
+{
+  "trading_mode_requested": "PAPER",
+  "trading_mode_applied": "PAPER",
+  "trading_mode_effective": "PAPER",
+  "guardian_authority_requested": true,
+  "guardian_authority_applied": true,
+  "guardian_authority_effective": true,
+  "global_portfolio_authority_requested": "OFF",
+  "global_portfolio_authority_applied": "OFF",
+  "global_portfolio_authority_effective": "OFF",
+  "legacy_admission_requested": true,
+  "legacy_admission_applied": true,
+  "legacy_admission_effective": true,
+  "live_history_mode_requested": "MINIMAL_REQUIRED_ONLY",
+  "live_history_mode_applied": "MINIMAL_REQUIRED_ONLY",
+  "live_history_mode_effective": "MINIMAL_REQUIRED_ONLY",
+  "source": "backend_default",
+  "requested_timestamp": "2026-07-21T00:29:24.694113+05:30",
+  "applied_timestamp": "2026-07-21T00:29:24.694122+05:30",
+  "ack": "APPLIED",
+  "configuration_version": 1
+}

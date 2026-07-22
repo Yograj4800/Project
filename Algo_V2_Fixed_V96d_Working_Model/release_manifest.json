@@ -1,0 +1,19 @@
+{
+  "generated_at": "2026-07-21T00:40:53.824855",
+  "build_exists": true,
+  "release_zip_exists": true,
+  "critical_hashes": {
+    "api_helper.py": "0f83ff895a19bf4273fc5f1b3a7600fe0fd1f252fbfca685c6e59538ad3b5271",
+    "dashboard.py": "d0a268eb2493ff34ff9666703051586efc882cd8417aed873549be94f7248470",
+    "trade_guardian.py": "bcab2dedfdc45a90d5ed675d46510aa6c7ecbd4e1245c8e7a441194f94bfaf98",
+    "market_intelligence.py": "dcd41fce2d576bf32290d80eb9decb51625ea2e032f67a705440cd30269129f0",
+    "backend_runtime.py": "b1cd7f09d804447118cf557b789d3d39a826a74dede73ffc3ed77529bde7aab0"
+  },
+  "critical_modules_in_zip": {
+    "api_helper.py": true,
+    "dashboard.py": true,
+    "trade_guardian.py": true,
+    "market_intelligence.py": true,
+    "backend_runtime.py": true
+  }
+}
