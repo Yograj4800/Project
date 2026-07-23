@@ -5,8 +5,185 @@ Includes: 4 original strategies + 6 new strategies = 10 total strategies
 
 import pandas as pd
 import numpy as np
+import time
 from datetime import datetime
 from backtesting_metrics import Trade, BacktestMetrics
+
+
+_STRATEGY_HEARTBEAT: dict[str, dict] = {}
+_LAST_STRATEGY_DIAGNOSTICS: dict[str, dict] = {}
+_STRATEGY_SLOW_MS = 250.0
+
+
+def get_strategy_heartbeat_snapshot() -> dict:
+    """Read-only shallow snapshot of per-strategy timing data."""
+    return {k: dict(v) for k, v in _STRATEGY_HEARTBEAT.items()}
+
+
+def get_last_strategy_diagnostics() -> dict:
+    """Read-only shallow snapshot of the latest production-cycle diagnostics."""
+    return {k: dict(v) for k, v in _LAST_STRATEGY_DIAGNOSTICS.items()}
+
+
+def get_current_execution_health(row: dict, now: float | None = None) -> dict:
+    """Classify the latest execution timing without mutating any strategy state."""
+    now = float(now if now is not None else time.time())
+    started = row.get("last_started_ts")
+    completed = row.get("last_completed_ts")
+    runtime_ms = float(row.get("runtime_ms", 0.0) or 0.0)
+    error = str(row.get("error", "") or "")
+
+    last_started_age = (now - float(started)) if started else None
+    last_completed_age = (now - float(completed)) if completed else None
+
+    if error:
+        health = "ERROR"
+        reason = error
+    elif completed is None and started is None:
+        health = "NOT_YET_RUN"
+        reason = "Strategy has not run in this session."
+    elif completed is None or (started and completed and float(started) > float(completed)):
+        health = "RUNNING"
+        reason = "Strategy call is currently in progress."
+    elif runtime_ms >= _STRATEGY_SLOW_MS:
+        health = "DEGRADED"
+        reason = f"Last runtime {runtime_ms:.1f} ms exceeded diagnostic slow threshold."
+    else:
+        health = "HEALTHY"
+        reason = "Latest execution completed normally."
+
+    return {
+        "execution_health": health,
+        "execution_reason": reason,
+        "last_started_age_s": round(last_started_age, 3) if last_started_age is not None else None,
+        "last_completed_age_s": round(last_completed_age, 3) if last_completed_age is not None else None,
+    }
+
+
+def _required_rows_for_strategy(name: str) -> int:
+    return {
+        "Vol_Squeeze": 30,
+        "FO_Sniper": 30,
+        "Momentum_Rider": 30,
+        "Momentum": 30,
+        "EMA_Trend": 30,
+        "Pattern_Rec": 30,
+        "Support_Resist": 50,
+        "Volume_Profile": 100,
+        "Ichimoku": 52,
+        "RSI_Divergence": 30,
+        "BB_Reversion": 30,
+        "Mkt_Structure": 30,
+        "Vol_Explosion": 30,
+        "Momentum_Burst": 30,
+    }.get(name, 30)
+
+
+def _diagnostic_status(action: str, rows_processed: int, required_rows: int, error: str = "") -> str:
+    if error:
+        return "ERROR"
+    if rows_processed <= 0:
+        return "NOT YET RUN"
+    if rows_processed < required_rows:
+        return "BLOCKED"
+    if action in ("BUY", "SELL"):
+        return "HEALTHY"
+    return "IDLE"
+
+
+def _store_strategy_diag(name: str, diag: dict) -> None:
+    _LAST_STRATEGY_DIAGNOSTICS[name] = dict(diag)
+
+
+def _run_strategy_once(name: str, strategy_fn, df: pd.DataFrame, data_age_min: float | None = None):
+    """Wrap an existing strategy call for diagnostics without changing its result."""
+    started = time.time()
+    prev = _STRATEGY_HEARTBEAT.get(name, {}) or {}
+    _STRATEGY_HEARTBEAT[name] = {
+        "last_started_ts": started,
+        "last_completed_ts": prev.get("last_completed_ts"),
+    }
+
+    rows_processed = int(len(df)) if df is not None else 0
+    required_rows = _required_rows_for_strategy(name)
+    base_diag = {
+        "strategy_name": name,
+        "started_at": datetime.fromtimestamp(started).isoformat(),
+        "completed_at": None,
+        "runtime_ms": 0.0,
+        "rows_processed": rows_processed,
+        "required_rows": required_rows,
+        "action": "WAIT",
+        "direction_bias": "Not reported by V82",
+        "setup_progress": "Not reported by V82",
+        "missing_conditions": "—",
+        "input_health": "HEALTHY" if rows_processed >= required_rows else "Unavailable",
+        "execution_health": "RUNNING",
+        "last_execution_start": started,
+        "last_execution_completion": None,
+        "latest_signal": "Unavailable",
+        "error": None,
+        "data_age_min": round(float(data_age_min), 3) if data_age_min is not None else None,
+        "data_timestamp": None,
+        "status": "RUNNING",
+        "result_age_sec": 0.0,
+    }
+
+    try:
+        raw = strategy_fn(df)
+    except Exception as exc:
+        finished = time.time()
+        _STRATEGY_HEARTBEAT[name] = {
+            "last_started_ts": started,
+            "last_completed_ts": finished,
+        }
+        err = f"{type(exc).__name__}: {exc}"
+        diag = dict(base_diag)
+        diag.update({
+            "completed_at": datetime.fromtimestamp(finished).isoformat(),
+            "runtime_ms": round((finished - started) * 1000.0, 3),
+            "execution_health": "ERROR",
+            "last_execution_completion": finished,
+            "error": err,
+            "status": "ERROR",
+        })
+        _store_strategy_diag(name, diag)
+        raise
+
+    finished = time.time()
+    _STRATEGY_HEARTBEAT[name] = {
+        "last_started_ts": started,
+        "last_completed_ts": finished,
+    }
+    action = "WAIT"
+    latest_signal = "Unavailable"
+    if isinstance(raw, (tuple, list)):
+        latest_signal = str(raw[0]) if len(raw) >= 1 else "Unavailable"
+        action = str(raw[1]) if len(raw) >= 2 else "WAIT"
+    elif isinstance(raw, dict):
+        latest_signal = str(raw.get("signal", "Unavailable"))
+        action = str(raw.get("action", "WAIT"))
+    else:
+        latest_signal = str(raw)
+
+    dyn = get_current_execution_health({
+        "last_started_ts": started,
+        "last_completed_ts": finished,
+        "runtime_ms": (finished - started) * 1000.0,
+        "error": "",
+    }, now=finished)
+    diag = dict(base_diag)
+    diag.update({
+        "completed_at": datetime.fromtimestamp(finished).isoformat(),
+        "runtime_ms": round((finished - started) * 1000.0, 3),
+        "action": action,
+        "execution_health": dyn.get("execution_health", "HEALTHY"),
+        "last_execution_completion": finished,
+        "latest_signal": latest_signal,
+        "status": _diagnostic_status(action, rows_processed, required_rows),
+    })
+    _store_strategy_diag(name, diag)
+    return raw
 
 def calculate_atr(df, period=14):
     data = df.copy()
@@ -390,10 +567,18 @@ def master_algo_brain(df):
     if df.empty or len(df) < 30:
         return {"signal": "NO DATA", "action": "WAIT", "spot": 0, "matrix": {}}
     curr_close = df['close'].iloc[-1]
-    sq_sig, sq_act, _, _, _ = apply_volatility_squeeze(df)
-    sn_sig, sn_act, _, _, _ = apply_fo_sniper(df)
-    mr_sig, mr_act, _, _, _ = apply_momentum_rider(df)
-    em_sig, em_act, _, _, _ = apply_ema_crossover(df)
+    data_age_min = None
+    try:
+        last_ts = df.index[-1]
+        if isinstance(last_ts, pd.Timestamp):
+            now_ts = pd.Timestamp.now(tz=last_ts.tz) if last_ts.tz else pd.Timestamp.now()
+            data_age_min = (now_ts - last_ts).total_seconds() / 60.0
+    except Exception:
+        data_age_min = None
+    sq_sig, sq_act, _, _, _ = _run_strategy_once("Vol_Squeeze", apply_volatility_squeeze, df, data_age_min)
+    sn_sig, sn_act, _, _, _ = _run_strategy_once("FO_Sniper", apply_fo_sniper, df, data_age_min)
+    mr_sig, mr_act, _, _, _ = _run_strategy_once("Momentum_Rider", apply_momentum_rider, df, data_age_min)
+    em_sig, em_act, _, _, _ = _run_strategy_once("EMA_Trend", apply_ema_crossover, df, data_age_min)
     matrix = {
         "Vol_Squeeze": {"signal": sq_sig, "action": sq_act},
         "FO_Sniper": {"signal": sn_sig, "action": sn_act},
@@ -416,23 +601,32 @@ def master_algo_brain_v2(df):
     if df.empty or len(df) < 30:
         return {"signal": "NO DATA", "action": "WAIT", "spot": 0, "matrix": {}}
     curr_close = df['close'].iloc[-1]
+    data_age_min = None
+    try:
+        last_ts = df.index[-1]
+        if isinstance(last_ts, pd.Timestamp):
+            now_ts = pd.Timestamp.now(tz=last_ts.tz) if last_ts.tz else pd.Timestamp.now()
+            data_age_min = (now_ts - last_ts).total_seconds() / 60.0
+    except Exception:
+        data_age_min = None
 
     # Strategies 1-10
-    sq_sig, sq_act, _, _, _ = apply_volatility_squeeze(df)
-    sn_sig, sn_act, _, _, _ = apply_fo_sniper(df)
-    mr_sig, mr_act, _, _, _ = apply_momentum_rider(df)
-    em_sig, em_act, _, _, _ = apply_ema_crossover(df)
-    pr_sig, pr_act, _, _, _ = apply_pattern_recognition(df)
-    sr_sig, sr_act, _, _, _ = apply_support_resistance(df)
-    vp_sig, vp_act, _, _, _ = apply_volume_profile(df)
-    ich_sig, ich_act, _, _, _ = apply_ichimoku(df)
-    rsi_sig, rsi_act, _, _, _ = apply_rsi_divergence(df)
-    bb_sig, bb_act, _, _, _ = apply_bollinger_mean_reversion(df)
+    sq_sig, sq_act, _, _, _ = _run_strategy_once("Vol_Squeeze", apply_volatility_squeeze, df, data_age_min)
+    sn_sig, sn_act, _, _, _ = _run_strategy_once("FO_Sniper", apply_fo_sniper, df, data_age_min)
+    mr_sig, mr_act, _, _, _ = _run_strategy_once("Momentum", apply_momentum_rider, df, data_age_min)
+    em_sig, em_act, _, _, _ = _run_strategy_once("EMA_Trend", apply_ema_crossover, df, data_age_min)
+    pr_sig, pr_act, _, _, _ = _run_strategy_once("Pattern_Rec", apply_pattern_recognition, df, data_age_min)
+    sr_sig, sr_act, _, _, _ = _run_strategy_once("Support_Resist", apply_support_resistance, df, data_age_min)
+    vp_sig, vp_act, _, _, _ = _run_strategy_once("Volume_Profile", apply_volume_profile, df, data_age_min)
+    ich_sig, ich_act, _, _, _ = _run_strategy_once("Ichimoku", apply_ichimoku, df, data_age_min)
+    rsi_sig, rsi_act, _, _, _ = _run_strategy_once("RSI_Divergence", apply_rsi_divergence, df, data_age_min)
+    bb_sig, bb_act, _, _, _ = _run_strategy_once("BB_Reversion", apply_bollinger_mean_reversion, df, data_age_min)
 
     # Strategy 11 — Market Structure Engine
     ms_result   = {"action": "WAIT", "signal": "Market Structure: loading...", "score": 50}
     ms_summary  = ""
     ms_breakout = {"alert": False}
+    _ms_started = time.time()
     try:
         from market_intelligence import structure_signal
         ms_result   = structure_signal(df)
@@ -440,16 +634,39 @@ def master_algo_brain_v2(df):
         ms_breakout = ms_result.get("breakout", {"alert": False})
     except Exception:
         pass
+    _ms_finished = time.time()
     ms_sig = ms_result.get("signal", "Market Structure: N/A")
     ms_act = ms_result.get("action", "WAIT")
+    _store_strategy_diag("Mkt_Structure", {
+        "strategy_name": "Mkt_Structure",
+        "started_at": datetime.fromtimestamp(_ms_started).isoformat(),
+        "completed_at": datetime.fromtimestamp(_ms_finished).isoformat(),
+        "runtime_ms": round((_ms_finished - _ms_started) * 1000.0, 3),
+        "rows_processed": int(len(df)),
+        "required_rows": _required_rows_for_strategy("Mkt_Structure"),
+        "action": ms_act,
+        "direction_bias": "Not reported by V82",
+        "setup_progress": "Not reported by V82",
+        "missing_conditions": "—",
+        "input_health": "HEALTHY",
+        "execution_health": "HEALTHY",
+        "last_execution_start": _ms_started,
+        "last_execution_completion": _ms_finished,
+        "latest_signal": ms_sig,
+        "error": None,
+        "data_age_min": round(float(data_age_min), 3) if data_age_min is not None else None,
+        "data_timestamp": None,
+        "status": _diagnostic_status(ms_act, int(len(df)), _required_rows_for_strategy("Mkt_Structure")),
+        "result_age_sec": 0.0,
+    })
 
     # Strategy 12 — Volume Explosion (catches first candle of explosive moves)
-    ve_result = apply_volume_explosion(df)
+    ve_result = _run_strategy_once("Vol_Explosion", apply_volume_explosion, df, data_age_min)
     ve_sig    = ve_result.get("signal", "Vol normal")
     ve_act    = ve_result.get("action", "WAIT")
 
     # Strategy 13 — Momentum Burst (catches sustained multi-candle directional moves)
-    mb_result = apply_momentum_burst(df, lookback=5)
+    mb_result = _run_strategy_once("Momentum_Burst", lambda data: apply_momentum_burst(data, lookback=5), df, data_age_min)
     mb_sig    = mb_result.get("signal", "No burst")
     mb_act    = mb_result.get("action", "WAIT")
 

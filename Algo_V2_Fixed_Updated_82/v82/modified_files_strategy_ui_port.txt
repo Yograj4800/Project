@@ -1,0 +1,9 @@
+v82/api_helper.py
+v82/dashboard.py
+v82/strategies.py
+v82/validate_v82_strategy_ui_selective_port.py
+v82/_validation_baseline/api_helper.py
+v82/_validation_baseline/dashboard.py
+v82/_validation_baseline/strategies.py
+v82/CHANGE_REPORT_strategy_ui_port.md
+v82/validation_report_strategy_ui_port.json

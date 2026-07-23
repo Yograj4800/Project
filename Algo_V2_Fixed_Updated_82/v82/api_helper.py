@@ -181,6 +181,8 @@ _alert_rejection_stats: dict = {
     "acc_filter":   0,   # accuracy filter
     "dedup":        0,   # duplicate contract already open
 }
+_REJECTION_LOG_MAX = 500
+_alert_rejection_log: list = []
 
 # ── DB Write Serialisation Lock ───────────────────────────────────────────────
 # SQLite allows concurrent reads but serialises writes. Under live-market stress

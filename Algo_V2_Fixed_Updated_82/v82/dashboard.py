@@ -191,6 +191,79 @@ def _log_exc(source: str, exc: Exception, extra: str = "") -> None:
     except Exception:
         pass   # Ring buffer itself must never crash
 
+
+def _configured_reentry_cooldown_mins() -> int:
+    """Read the single V82 cooldown setting with safe clamping."""
+    try:
+        raw = st.session_state.get("_reentry_cooldown_mins", 5)
+        mins = int(raw)
+    except Exception:
+        mins = 5
+    mins = max(2, min(10, mins))
+    try:
+        if st.session_state.get("_reentry_cooldown_mins") != mins:
+            st.session_state["_reentry_cooldown_mins"] = mins
+    except Exception:
+        pass
+    return mins
+
+
+def _safe_age_seconds(ts) -> float | None:
+    try:
+        if ts in (None, "", 0):
+            return None
+        if isinstance(ts, datetime):
+            return max(0.0, (datetime.now(ts.tzinfo) - ts).total_seconds() if ts.tzinfo else (datetime.now() - ts).total_seconds())
+        return max(0.0, time.time() - float(ts))
+    except Exception:
+        return None
+
+
+def _format_age(age_s: float | None, empty: str = "—") -> str:
+    if age_s is None:
+        return empty
+    if age_s < 1:
+        return "<1s"
+    if age_s < 60:
+        return f"{age_s:.0f}s ago"
+    if age_s < 3600:
+        return f"{age_s / 60:.1f}m ago"
+    return f"{age_s / 3600:.1f}h ago"
+
+
+def _push_rejection_detail(contract: str, strategy: str, live_signal: dict, reason: str) -> None:
+    """Append one bounded rejection-detail row without touching the alert path."""
+    try:
+        sig = dict(live_signal) if isinstance(live_signal, dict) else {}
+        now = datetime.now()
+        cool_active, cool_remaining = _in_cooldown(contract)
+        entry = {
+            "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "symbol": sig.get("symbol") or st.session_state.get("_selected_asset", "NIFTY 50"),
+            "option_side": sig.get("option_side") or ("CE" if "CE" in str(contract) else "PE" if "PE" in str(contract) else "—"),
+            "strike": sig.get("strike") or re.findall(r"(\d{4,6})", str(contract or ""))[-1] if re.findall(r"(\d{4,6})", str(contract or "")) else "—",
+            "contract": str(contract or ""),
+            "strategy": str(strategy or sig.get("strategy", "")),
+            "proposed_action": str(sig.get("action", sig.get("signal", "WAIT"))),
+            "rejection_category": str(reason).split(":")[0],
+            "exact_rejection_reason": str(reason),
+            "alert_threshold": st.session_state.get("_alert_threshold", "—"),
+            "accuracy_filter": st.session_state.get("_min_accuracy_filter", "—"),
+            "confidence_score": sig.get("confidence", "—"),
+            "bull_score": sig.get("bull_score", sig.get("bs", "—")),
+            "health_score": sig.get("health_score", sig.get("health", "—")),
+            "data_age": sig.get("data_age", sig.get("data_age_min", "—")),
+            "cooldown_remaining": (f"{cool_remaining:.1f}m" if cool_active else "0m"),
+            "duplicate_signal_status": "duplicate" if "duplicate" in str(reason).lower() or "dedup" in str(reason).lower() else "clear",
+            "market_phase": sig.get("market_phase", sig.get("phase", "—")),
+            "additional_details": sig.get("analysis_summary", sig.get("signal", "—")),
+        }
+        api_helper._alert_rejection_log.append(entry)
+        if len(api_helper._alert_rejection_log) > getattr(api_helper, "_REJECTION_LOG_MAX", 500):
+            del api_helper._alert_rejection_log[:-getattr(api_helper, "_REJECTION_LOG_MAX", 500)]
+    except Exception:
+        pass
+
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
 # ─────────────────────────────────────────────────────────────────────────────
@@ -420,6 +493,8 @@ _defaults = {
     "conn_test_logs":     [],
     "tickers_initialized": False,
     "alerts_initialized": False,
+    "_reentry_cooldown_mins": 5,
+    "_strategy_cycle_count": 0,
 }
 
 # Guardian Manager — ALWAYS use the module-level singleton.
@@ -991,20 +1066,22 @@ _REJECTION_LOG: list = []   # [{time, contract, strategy, signal, reason, bs, co
 def _log_signal_rejection(contract: str, strategy: str, live_signal: dict, reason: str):
     """Record why a signal was rejected for display in Signal Rejection Report."""
     try:
+        _sig_for_log = dict(live_signal) if isinstance(live_signal, dict) else {}
         _REJECTION_LOG.append({
             "Time":       datetime.now().strftime("%H:%M:%S"),
             "Contract":   contract[-12:],
             "Strategy":   strategy,
-            "Signal":     live_signal.get("signal", "?"),
-            "BullScore":  live_signal.get("bull_score", live_signal.get("bs", "?")),
-            "Confidence": live_signal.get("confidence", "?"),
-            "Advantage":  live_signal.get("advantage", "?"),
+            "Signal":     _sig_for_log.get("signal", "?"),
+            "BullScore":  _sig_for_log.get("bull_score", _sig_for_log.get("bs", "?")),
+            "Confidence": _sig_for_log.get("confidence", "?"),
+            "Advantage":  _sig_for_log.get("advantage", "?"),
             "Reason":     reason,
         })
         if len(_REJECTION_LOG) > 200:
             _REJECTION_LOG.pop(0)
     except Exception:
         pass
+    _push_rejection_detail(contract, strategy, live_signal, reason)
 
 def get_rejection_report() -> list:
     return list(reversed(_REJECTION_LOG))
@@ -1527,12 +1604,12 @@ def _refresh_open_alerts(df_map):
         if csl > 0 and live_price > 0 and live_price <= csl:
             reason = f"SL hit at ₹{live_price:.2f} (SL=₹{csl:.2f})"
             _close_live_alert(contract, alert, reason,
-                              cooldown_minutes=int(st.session_state.get("_reentry_cooldown_mins", 10)))
+                              cooldown_minutes=_configured_reentry_cooldown_mins())
             continue
         if ctgt > 0 and live_price > 0 and live_price >= ctgt:
             reason = f"Target reached ₹{live_price:.2f} ≥ ₹{ctgt:.2f}"
             _close_live_alert(contract, alert, reason,
-                              cooldown_minutes=int(st.session_state.get("_reentry_cooldown_mins", 10)))
+                              cooldown_minutes=_configured_reentry_cooldown_mins())
             continue
 
         # ── If also in df_map, do the full signal re-evaluation ──────────
@@ -1545,7 +1622,7 @@ def _refresh_open_alerts(df_map):
         reason = _should_close_alert(alert)
         if reason:
             _close_live_alert(contract, alert, reason,
-                              cooldown_minutes=int(st.session_state.get("_reentry_cooldown_mins", 10)))
+                              cooldown_minutes=_configured_reentry_cooldown_mins())
             continue
 
         st.session_state.get("open_live_alerts", {})[contract] = alert
@@ -2617,31 +2694,48 @@ with st.sidebar.expander("🎯 Asset & Timeframe", expanded=True):
 # ── Ghost alert cleanup ──────────────────────────────────────────────────────
 # ── Strategy Engine Heartbeat ─────────────────────────────────────────────────
 with st.sidebar.expander("💓 Strategy Engine Heartbeat", expanded=True):
-    import time as _hb_disp
-    _rc   = st.session_state.get("_render_count", 0)
-    _lrt  = st.session_state.get("_last_render_ts", 0)
-    _age  = round(_hb_disp.time() - _lrt, 1) if _lrt else 0
-    _ap   = bool(st.session_state.get("auto_pilot_active", False))
+    _rc = st.session_state.get("_render_count", 0)
+    _lrt = st.session_state.get("_last_render_ts", 0)
+    _ap = bool(st.session_state.get("auto_pilot_active", False))
+    _frag_rc = int(st.session_state.get("_atm_fragment_render_count", 0) or 0)
+    _frag_age = _format_age(_safe_age_seconds(st.session_state.get("_last_atm_fragment_ts", 0.0)), "Unavailable")
+    _sig = st.session_state.get("_live_strategy_signal", {}) or {}
+    _cycle_count = int(st.session_state.get("_strategy_cycle_count", 0) or 0)
+    _cycle_start = _sig.get("cycle_started_at")
+    _cycle_end = _sig.get("last_cycle_ts")
+    _cycle_runtime = _sig.get("runtime_ms")
+    _last_success = _sig.get("last_success_ts", _cycle_end)
+    _last_error = _sig.get("engine_error") or "None"
+    _data_age = _sig.get("data_age_min")
+    _status = "RUNNING" if _ap and api_helper.is_market_hours() else "IDLE" if _ap else "OFF"
+    if _sig:
+        _last_completed_age = _safe_age_seconds(_cycle_end)
+        if _last_completed_age is not None and _last_completed_age > 60:
+            _status = "STALE"
+        if _sig.get("engine_error"):
+            _status = "ERROR"
 
     _hb_c1, _hb_c2 = st.columns(2)
-    _hb_c1.metric("Page Rerenders", _rc,
-                   help="Increments every full page re-run. Should increase every 3s during market hours.")
-    _hb_c2.metric("Last Render", f"{_age}s ago",
-                   help="Time since the strategy engine last ran. Max 3s if Auto-Pilot is ON.")
-
-    if _ap and api_helper.is_market_hours():
-        st.success("🟢 Engine active — rerenders every **3s** (market hours)")
-        st.caption(
-            "**Page Rerenders** must increase continuously. "
-            "If stuck → Auto-Pilot may have been turned off."
-        )
-    elif _ap:
-        st.info("⏸️ Auto-Pilot ON — market closed, rerenders every 30s")
-    else:
-        st.warning("🔴 Auto-Pilot OFF — engine stopped. Enable above to start scanning.")
+    _hb_c1.metric("Engine Status", _status)
+    _hb_c2.metric("Cycles", _cycle_count)
+    st.caption(
+        f"Last scan start: {_format_age(_safe_age_seconds(_cycle_start), 'Not yet run')} | "
+        f"Last completion: {_format_age(_safe_age_seconds(_cycle_end), 'Not yet run')}"
+    )
+    st.caption(
+        f"Last success: {_format_age(_safe_age_seconds(_last_success), 'Not yet run')} | "
+        f"Cycle runtime: {f'{float(_cycle_runtime):.1f} ms' if _cycle_runtime not in (None, '') else '—'}"
+    )
+    st.caption(
+        f"Latest strategy data: {f'{float(_data_age):.1f}m old' if _data_age not in (None, '') else 'Unavailable'} | "
+        f"Main rerenders: {_rc} | Last main rerender: {_format_age(_safe_age_seconds(_lrt), 'Unavailable')}"
+    )
+    st.caption(f"ATM fragment refreshes: {_frag_rc} | Last ATM fragment refresh: {_frag_age}")
+    st.caption(f"Configured engine interval (read-only): 3s during market hours")
+    st.caption(f"Last error: {_last_error}")
 
 with st.sidebar.expander("🚫 Alert Rejection Monitor", expanded=True):
-    st.caption("Counts WHY signals were blocked today. Resets on restart.")
+    st.caption("Passive view of existing V82 alert rejections. Resets on restart.")
     try:
         _rs = api_helper._alert_rejection_stats
         _total_blocked = sum(_rs.values())
@@ -2665,24 +2759,52 @@ with st.sidebar.expander("🚫 Alert Rejection Monitor", expanded=True):
                 _v = _rs.get(_k, 0)
                 if _v > 0:
                     _rcols[_i % 2].metric(_label, _v)
+            _detail_log = list(reversed(getattr(api_helper, "_alert_rejection_log", [])))
+            _latest_rej = _detail_log[0]["timestamp"] if _detail_log else "—"
             st.caption(f"Total blocked today: **{_total_blocked}**")
-            if st.button("🔄 Reset Counters", key="_reset_rej_stats"):
+            st.caption(f"Most recent rejection: `{_latest_rej}` | Session records: **{len(_detail_log)}**")
+            if _detail_log:
+                _df_rej = pd.DataFrame(_detail_log[:100])
+                st.dataframe(_df_rej, hide_index=True, width='stretch', height=min(420, 35 * (len(_df_rej) + 1)))
+            _c1, _c2 = st.columns(2)
+            if _c1.button("🧹 Clear Detail", key="_clear_rej_detail"):
+                try:
+                    api_helper._alert_rejection_log.clear()
+                except Exception:
+                    pass
+                _safe_rerun()
+            if _c2.button("🗑️ Clear All", key="_reset_rej_stats"):
                 for _k in api_helper._alert_rejection_stats:
                     api_helper._alert_rejection_stats[_k] = 0
+                try:
+                    api_helper._alert_rejection_log.clear()
+                except Exception:
+                    pass
                 st.rerun()
     except Exception as _rs_err:
         st.caption(f"Monitor error: {_rs_err}")
 
     st.divider()
     st.markdown("**❄️ Re-entry Cooldown**")
-    _reentry_mins = st.slider(
+    _existing_cd = _configured_reentry_cooldown_mins()
+    _selected_cd = st.selectbox(
         "Minutes before same contract can re-enter",
-        min_value=0, max_value=60, step=5,
-        value=st.session_state.get("_reentry_cooldown_mins", 10),
-        key="_reentry_cooldown_mins",
-        help="0 = no cooldown (not recommended). After an SL or exit, "
-             "this many minutes must pass before the same contract can alert again."
+        options=list(range(2, 11)),
+        index=max(0, min(8, _existing_cd - 2)),
+        key="_reentry_cooldown_mins_select",
+        help="Uses the existing V82 cooldown gate only. No second cooldown is added.",
     )
+    st.session_state["_reentry_cooldown_mins"] = int(_selected_cd)
+    st.caption(f"Re-entry Cooldown: {int(_selected_cd)} minutes")
+    _now_cd = datetime.now()
+    _active_cd = {k: v for k, v in _TRADE_COOLDOWN.items() if _now_cd < v}
+    if _active_cd:
+        for _c, _exp in sorted(_active_cd.items()):
+            _rem = (_exp - _now_cd).total_seconds() / 60
+            st.caption(
+                f"{_c[-12:]} | Last alert time: {(_exp - timedelta(minutes=int(_selected_cd))).strftime('%H:%M:%S')} | "
+                f"Eligible again at: {_exp.strftime('%H:%M:%S')} | Remaining cooldown: {_rem:.1f}m"
+            )
 
 with st.sidebar.expander("🛠️ Maintenance", expanded=False):
     st.caption("Use if you see Watchdog restarting alerts that aren't visible in the UI")
@@ -2832,6 +2954,57 @@ with st.sidebar.expander("🩺 System Health", expanded=True):
         f"{_err_icon} **Error Log** "
         f"<span style='color:#6e7681;font-size:0.72rem'>"
         f"{_err_count} recent error{'s' if _err_count != 1 else ''}</span>",
+        unsafe_allow_html=True
+    )
+    _health_sig = st.session_state.get("_live_strategy_signal", {}) or {}
+    _hb_age = _safe_age_seconds(_health_sig.get("last_cycle_ts"))
+    _latest_data_age = _health_sig.get("data_age_min")
+    _engine_state = str((_health_sig.get("engine_error") and "ERROR") or ("RUNNING" if st.session_state.get("auto_pilot_active") else "IDLE"))
+    _engine_icon = "🟢" if _engine_state == "RUNNING" else "🔴" if _engine_state == "ERROR" else "🟡"
+    st.markdown(
+        f"{_engine_icon} **Strategy Engine** "
+        f"<span style='color:#6e7681;font-size:0.72rem'>{_engine_state} | "
+        f"last heartbeat {_format_age(_hb_age, 'Unavailable')}</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟡 **Latest Data Age** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"{f'{float(_latest_data_age):.1f}m old' if _latest_data_age not in (None, '') else 'Unavailable in V82'}</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟡 **Latest Candle Age** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"{f'{float(_latest_data_age):.1f}m old' if _latest_data_age not in (None, '') else 'Unavailable in V82'}</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟢 **Alert Pipeline** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"Using existing V82 registration path</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟢 **Alert Rejection Logger** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"{len(getattr(api_helper, '_alert_rejection_log', []))} retained records</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟢 **Re-entry Cooldown Configuration** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"{_configured_reentry_cooldown_mins()} minutes</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟢 **Active-alert Registry** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"{len(st.session_state.get('open_live_alerts', {}))} open alerts</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟡 **ATM Radar Freshness** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"{_format_age(_safe_age_seconds(st.session_state.get('_last_atm_fragment_ts', 0.0)), 'Unavailable in V82')}</span>",
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        f"🟡 **Main UI Freshness** <span style='color:#6e7681;font-size:0.72rem'>"
+        f"{_format_age(_safe_age_seconds(st.session_state.get('_last_render_ts', 0.0)), 'Unavailable')}</span>",
         unsafe_allow_html=True
     )
 
@@ -3760,7 +3933,7 @@ def _atm_radar_fragment():
         pass
 
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["🖥️ LIVE CONTROL", "📊 CHART", "🕰️ BACKTESTER", "🧠 MARKET INTEL", "🧪 SIMULATOR"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["🖥️ LIVE CONTROL", "📊 CHART", "🕰️ BACKTESTER", "🧠 MARKET INTEL", "🧪 SIMULATOR", "🧬 STRATEGY ENGINE"])
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3944,6 +4117,35 @@ with tab1:
                     )
 
     st.markdown(f"### ⚡ Live Strategy Matrix — `{user_input}`")
+    _telemetry_state = st.session_state.get("_live_strategy_signal", {}) or {}
+    _telemetry_cache_age = None
+    if _MC:
+        try:
+            _telemetry_cache_age = _MC.get("spot_age_secs", None)
+        except Exception:
+            _telemetry_cache_age = None
+    if _telemetry_cache_age is None:
+        _telemetry_cache_age = _telemetry_state.get("cache_age_seconds")
+    _telemetry_refresh = _telemetry_state.get("runtime_ms")
+    _telemetry_cycles = int(st.session_state.get("_strategy_cycle_count", 0) or 0)
+    st.markdown(
+        "<div style='display:flex;gap:18px;flex-wrap:wrap;font-size:0.74rem;color:#8b949e;"
+        "margin:4px 0 10px 0;padding:8px 12px;border:1px solid #21262d;border-radius:10px;background:#0d1117'>"
+        f"<span><b>Cache:</b> {f'{float(_telemetry_cache_age):.1f}s ago' if _telemetry_cache_age not in (None, '') else 'unavailable'}</span>"
+        f"<span><b>Refresh:</b> {f'{float(_telemetry_refresh):.1f} ms' if _telemetry_refresh not in (None, '') else '—'}</span>"
+        f"<span><b>Cycles:</b> {_telemetry_cycles}</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    if not st.session_state.auto_pilot_active:
+        st.markdown(
+            "<div style='width:100%;padding:14px 16px;border-radius:12px;"
+            "border:1px solid #5a3a1f;background:linear-gradient(135deg,#2b190d,#3b220f);"
+            "color:#f9c784;font-weight:700;margin-bottom:12px'>"
+            "⏸️ AUTO-PILOT is OFF. Toggle it in the sidebar to start scanning."
+            "</div>",
+            unsafe_allow_html=True,
+        )
 
     if st.session_state.auto_pilot_active:
 
@@ -3980,10 +4182,12 @@ with tab1:
             st.error(f"⚠️ No data for `{user_input}` [{selected_timeframe}]. Click **Sync Feed** in the sidebar.")
         else:
             # ── Strategy engine ────────────────────────────────────────────────
+            _cycle_started_at = time.time()
             if "V2" in strategy_mode:
                 master_result = strategies.master_algo_brain_v2(spot_df)
             else:
                 master_result = strategies.master_algo_brain(spot_df)
+            _cycle_completed_at = time.time()
 
             matrix   = master_result.get("matrix", {})
             action   = master_result.get("action", "WAIT")
@@ -4049,6 +4253,7 @@ with tab1:
             _fast_act    = master_result.get("fast_signal")
             _fast_source = master_result.get("fast_source","")
 
+            st.session_state["_strategy_cycle_count"] = int(st.session_state.get("_strategy_cycle_count", 0) or 0) + 1
             st.session_state["_live_strategy_signal"] = {
                 "action":          action,
                 "buy_count":       _buy_count,
@@ -4059,6 +4264,19 @@ with tab1:
                 "fast_act":        _fast_act,
                 "fast_source":     _fast_source,
                 "n_strats":        len(master_result.get("matrix",{})),
+                "matrix":          strategies.get_last_strategy_diagnostics(),
+                "raw_matrix":      matrix,
+                "strategy_mode":   strategy_mode,
+                "symbol":          user_input,
+                "timeframe":       selected_timeframe,
+                "candles":         len(spot_df),
+                "data_age_min":    _staleness_min if "_staleness_min" in locals() else None,
+                "runtime_ms":      round((_cycle_completed_at - _cycle_started_at) * 1000.0, 3),
+                "cycle_started_at": _cycle_started_at,
+                "last_cycle_ts":   _cycle_completed_at,
+                "last_success_ts": _cycle_completed_at,
+                "cycle_count":     st.session_state["_strategy_cycle_count"],
+                "cache_age_seconds": _telemetry_cache_age,
             }
 
             # Fragment renders the banner with live spot (2s refresh, no page rerun)
@@ -4094,7 +4312,7 @@ with tab1:
                 # every 3s → IndexDriven fires 10+ identical log entries per minute.
                 _buy_last  = st.session_state.get("_idx_buy_last_ts",  0)
                 _sell_last = st.session_state.get("_idx_sell_last_ts", 0)
-                _idx_cd    = max(30, int(st.session_state.get("_reentry_cooldown_mins", 10)) * 60)
+                _idx_cd    = max(30, _configured_reentry_cooldown_mins() * 60)
                 if _index_says_buy:
                     if (_now_ms - _buy_last) > _idx_cd:
                         st.session_state["_idx_buy_flag"] = True
@@ -4962,9 +5180,6 @@ with tab1:
                 else:
                     st.caption("No API calls logged yet.")
 
-    else:
-        st.warning("⏸️ AUTO-PILOT is OFF. Toggle it in the sidebar to start scanning.")
-
     # ── Guardian Analytics ──────────────────────────────────────────────────
     with st.expander("📊 Guardian Analytics — Trade History", expanded=False):
         _render_guardian_analytics()
@@ -5563,6 +5778,62 @@ with tab5:
             "- All completed trades with P&L  \n\n"
             "Use this to tune **Alert Threshold**, **SL Multiplier**, and **Cooldown** before market opens."
         )
+
+
+with tab6:
+    st.markdown("## 🧬 Strategy Engine")
+    st.caption(
+        "Observational only. This tab reads the latest production-cycle diagnostics already captured by "
+        "LIVE CONTROL. It does not execute strategies, fetch history, or place broker calls."
+    )
+    _se = st.session_state.get("_live_strategy_signal", {}) or {}
+    _se_matrix = _se.get("matrix", {}) or {}
+    if not _se:
+        st.info("No production scan has completed in this session yet.")
+    else:
+        _engine_age = _safe_age_seconds(_se.get("last_cycle_ts"))
+        _engine_status = "ERROR" if _se.get("engine_error") else "STALE" if (_engine_age and _engine_age > 60) else "HEALTHY"
+        _se_h1, _se_h2, _se_h3, _se_h4 = st.columns(4)
+        _se_h1.metric("Engine Status", _engine_status)
+        _se_h2.metric("Cycles", int(_se.get("cycle_count", 0) or 0))
+        _se_h3.metric("Last Runtime", f"{float(_se.get('runtime_ms', 0) or 0):.1f} ms")
+        _se_h4.metric("Latest Data Age", f"{float(_se.get('data_age_min', 0) or 0):.1f} min" if _se.get("data_age_min") not in (None, "") else "Unavailable")
+        st.caption(
+            f"Last scan start: {_format_age(_safe_age_seconds(_se.get('cycle_started_at')), 'Not yet run')} | "
+            f"Last completion: {_format_age(_engine_age, 'Not yet run')}"
+        )
+        if _se.get("engine_error"):
+            st.error(_se.get("engine_error"))
+
+        _rows = []
+        for _name, _diag in _se_matrix.items():
+            _dyn = strategies.get_current_execution_health(_diag, now=time.time())
+            _completed_age = _dyn.get("last_completed_age_s")
+            _row_status = _diag.get("status", "NOT YET RUN")
+            if _completed_age is not None and _completed_age > 60 and _row_status not in ("ERROR", "RUNNING"):
+                _row_status = "STALE"
+            _rows.append({
+                "Strategy name": _name,
+                "Current result or action": _diag.get("action", "WAIT"),
+                "Direction bias": _diag.get("direction_bias", "Not reported by V82"),
+                "Setup progress": _diag.get("setup_progress", "Not reported by V82"),
+                "Input health": _diag.get("input_health", "Unavailable"),
+                "Execution health": _dyn.get("execution_health", _diag.get("execution_health", "Unavailable")),
+                "Last execution start": _diag.get("started_at", "—"),
+                "Last execution completion": _diag.get("completed_at", "—"),
+                "Runtime in milliseconds": _diag.get("runtime_ms", 0.0),
+                "Rows processed": _diag.get("rows_processed", 0),
+                "Latest signal": _diag.get("latest_signal", "Unavailable"),
+                "Missing conditions": _diag.get("missing_conditions", "—"),
+                "Error or blocked reason": _diag.get("error") or _dyn.get("execution_reason", "—"),
+                "Data timestamp": _diag.get("data_timestamp", "Unavailable"),
+                "Result age": _format_age(_completed_age, "—"),
+                "Status": _row_status,
+            })
+        if _rows:
+            st.dataframe(pd.DataFrame(_rows), hide_index=True, width='stretch')
+        else:
+            st.info("Strategy diagnostics are not available yet for this cycle.")
 
 
 if st.session_state.auto_pilot_active:

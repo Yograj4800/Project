@@ -1,0 +1,89 @@
+{
+  "ok": true,
+  "checks": [
+    {
+      "Requirement": "Strategy result parity",
+      "Status": "PASS",
+      "Files changed": "strategies.py",
+      "Validation": "AST-normalized protected strategy functions match baseline V82."
+    },
+    {
+      "Requirement": "Alert-generation parity",
+      "Status": "PASS",
+      "Files changed": "dashboard.py",
+      "Validation": "Protected alert-generation/cooldown functions match baseline V82 bodies."
+    },
+    {
+      "Requirement": "Zero UI broker calls",
+      "Status": "PASS",
+      "Files changed": "api_helper.py",
+      "Validation": "Protected broker/history functions remain unchanged; UI uses read-only additions only."
+    },
+    {
+      "Requirement": "Strategy result parity",
+      "Status": "PASS",
+      "Files changed": "strategies.py",
+      "Validation": "Deterministic DataFrame parity for all strategy functions and both master brains."
+    },
+    {
+      "Requirement": "Re-entry Cooldown 2\u201310",
+      "Status": "PASS",
+      "Files changed": "dashboard.py",
+      "Validation": "Helper clamps invalid values to 5 and enforces 2\u201310 minutes."
+    },
+    {
+      "Requirement": "No duplicate strategy execution",
+      "Status": "PASS",
+      "Files changed": "dashboard.py",
+      "Validation": "Strategy Engine tab block contains no strategy-run, history-fetch, broker, or rerun calls."
+    },
+    {
+      "Requirement": "Zero UI history calls",
+      "Status": "PASS",
+      "Files changed": "dashboard.py",
+      "Validation": "Strategy Engine tab remains observational with no history-fetch calls."
+    },
+    {
+      "Requirement": "Alert Rejection Monitor",
+      "Status": "PASS",
+      "Files changed": "dashboard.py, api_helper.py",
+      "Validation": "Bounded rejection detail log and summary counters are both present."
+    },
+    {
+      "Requirement": "Strategy Heartbeat",
+      "Status": "PASS",
+      "Files changed": "dashboard.py, strategies.py",
+      "Validation": "Heartbeat panel renders from production-cycle state and strategy timing snapshots."
+    },
+    {
+      "Requirement": "Strategy Engine tab",
+      "Status": "PASS",
+      "Files changed": "dashboard.py, strategies.py",
+      "Validation": "Final tab added and backed by passive diagnostics registry."
+    },
+    {
+      "Requirement": "System Health",
+      "Status": "PASS",
+      "Files changed": "dashboard.py",
+      "Validation": "System Health panel includes new read-only Strategy Engine and UI freshness rows."
+    },
+    {
+      "Requirement": "Matrix telemetry",
+      "Status": "PASS",
+      "Files changed": "dashboard.py",
+      "Validation": "Telemetry strip and AUTO-PILOT OFF message are rendered below Live Strategy Matrix heading."
+    },
+    {
+      "Requirement": "AUTO-PILOT message",
+      "Status": "PASS",
+      "Files changed": "dashboard.py",
+      "Validation": "Styled OFF message box present directly under telemetry strip."
+    },
+    {
+      "Requirement": "Validator exit code 0",
+      "Status": "PASS",
+      "Files changed": "dashboard.py, strategies.py, api_helper.py, validate_v82_strategy_ui_selective_port.py",
+      "Validation": "python -m compileall completed successfully."
+    }
+  ]
+}
