@@ -1,0 +1,38 @@
+
+============================================================
+  HFT Pro Terminal — AngelOne Algo Dashboard
+============================================================
+
+[0/4] Proxy environment cleared (NO_PROXY=*)
+       Registry proxy disabled.
+
+[1/4] Clearing Python bytecode cache...
+       Done.
+
+[2/4] Installing dependencies...
+
+[3/4] Verifying critical packages...
+  SmartApi: OK
+  pyotp:    OK
+
+[4/4] Testing API connection...
+
+============================================================
+  Angel One SmartAPI � Connection Test
+============================================================
+
+[1/6] Checking required packages...
+
+ ─────────────────────────────────────────────────────────────
+ If test passed (shown above), press any key to launch dashboard.
+ If test FAILED, fix the error shown above first.
+ ─────────────────────────────────────────────────────────────
+Press any key to continue . . . 
+
+ Starting Streamlit dashboard...
+
+
+  You can now view your Streamlit app in your browser.
+
+  URL: http://127.0.0.1:8501
+

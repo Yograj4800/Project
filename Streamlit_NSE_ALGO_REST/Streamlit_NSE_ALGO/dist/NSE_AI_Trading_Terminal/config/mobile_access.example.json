@@ -1,0 +1,6 @@
+{
+  "username": "mobileadmin",
+  "password_hash": "pbkdf2_sha256$200000$REPLACE_WITH_GENERATED_SALT$REPLACE_WITH_GENERATED_HASH",
+  "session_timeout_minutes": 30,
+  "updated_at": "YYYY-MM-DDTHH:MM:SS"
+}
